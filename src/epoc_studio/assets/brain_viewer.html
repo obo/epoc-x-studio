@@ -914,6 +914,53 @@
     const brainGroup = new THREE.Group();
     scene.add(brainGroup);
 
+    // ---- Live head tilt. The backend adds frame.tilt (pitch / roll in degrees from the headset's accelerometer, relative
+    // to the wearer's usual posture, plus the age of the newest sample). The brain model is tilted a little about its own
+    // centre; the camera's orbit (the basic spin) is untouched. Fast head movements are shown in full, up to TILT_MAX_DEG
+    // from the base; a slow or held tilt only slightly (TILT_SLOW_GAIN of it): the part of the angle that a low-pass
+    // (TILT_SLOW_S) has caught up with is shown scaled down, so a nod shows in full and then relaxes to the slight tilt.
+    // Without fresh accelerometer data for TILT_HOLD_S the shown tilt fades slowly to zero over TILT_FADE_S, leaving only
+    // the spin; it comes back when data returns.
+    const TILT_MAX_DEG = 70;
+    const TILT_SLOW_GAIN = 0.5;
+    const TILT_SLOW_S = 2.5;
+    const TILT_HOLD_S = 30;
+    const TILT_FADE_S = 15;
+    const TILT_SMOOTH_S = 0.05;
+    const tilt = { pivot: new THREE.Vector3(), basePos: new THREE.Vector3(), ready: false, dirty: false,
+                   tp: 0, tr: 0, sp: 0, sr: 0, cp: 0, cr: 0, age0: Infinity, at: 0 };
+    const tiltTmp = new THREE.Vector3();
+    function setTiltTarget(t) {
+      if (!t || !t.valid || typeof t.age_s !== "number") return;
+      const lim = TILT_MAX_DEG, d2r = Math.PI / 180;
+      tilt.tp = Math.max(-lim, Math.min(lim, t.pitch_deg)) * d2r;               // + = nose down
+      tilt.tr = Math.max(-lim, Math.min(lim, t.roll_deg)) * d2r;                // + = right ear down
+      tilt.age0 = t.age_s;
+      tilt.at = performance.now();
+    }
+    function updateTilt(dt) {                     // true while the brain is still moving
+      const age = tilt.age0 + (performance.now() - tilt.at) / 1000;
+      let w = 1;
+      if (!isFinite(age)) w = 0;
+      else if (age > TILT_HOLD_S) { const x = Math.min(1, (age - TILT_HOLD_S) / TILT_FADE_S); w = 1 - x * x * (3 - 2 * x); }
+      const ks = 1 - Math.exp(-dt / TILT_SLOW_S);
+      tilt.sp += (tilt.tp - tilt.sp) * ks;                                  // the slow part of the angle
+      tilt.sr += (tilt.tr - tilt.sr) * ks;
+      const shownP = (tilt.tp - (1 - TILT_SLOW_GAIN) * tilt.sp) * w;
+      const shownR = (tilt.tr - (1 - TILT_SLOW_GAIN) * tilt.sr) * w;
+      const k = 1 - Math.exp(-dt / TILT_SMOOTH_S);
+      const np = tilt.cp + (shownP - tilt.cp) * k;
+      const nr = tilt.cr + (shownR - tilt.cr) * k;
+      const moved = Math.abs(np - tilt.cp) + Math.abs(nr - tilt.cr) > 2e-6;
+      tilt.cp = np; tilt.cr = nr;
+      if (!tilt.ready || !(moved || tilt.dirty)) return false;
+      tilt.dirty = false;
+      brainGroup.rotation.set(tilt.cp, 0, tilt.cr);                        // x: nod (front down), z: right ear down
+      tiltTmp.copy(tilt.basePos).sub(tilt.pivot).applyEuler(brainGroup.rotation).add(tilt.pivot);
+      brainGroup.position.copy(tiltTmp);                                     // so that it tilts about its centre
+      return true;
+    }
+
     // Build a watertight vertex-clustered BufferGeometry for fast hover raycasting
     // or simplifying opaque inner occluders without gaps.
     function decimateGeometryByGrid(geo, gridSize = 7, minTriCount = 350) {
@@ -1338,7 +1385,11 @@
         if (!centeredBox.isEmpty()) {
           const bSize = centeredBox.getSize(new THREE.Vector3());
           brainHalfWidthWorld = Math.max(0.5, Math.max(bSize.x, bSize.z) * 0.5);
+          centeredBox.getCenter(tilt.pivot);
         }
+        tilt.basePos.copy(brainGroup.position);
+        tilt.ready = true;
+        tilt.dirty = true;
         for (const mesh of lobeMeshList) {
           if (yOffset !== 0) {
             mesh.userData.centroid.y += brainGroup.position.y;
@@ -1392,6 +1443,9 @@
         loggerPort = j.logger_port || null;
         document.body.classList.toggle("live-only", !!j.live_only);
         const ids = j.devices.map(d => d.id);
+        if (!deviceId) {                       // no ?device=: the device last chosen in this browser (key shared with the activity logger)
+          try { const st = localStorage.getItem("msl-device"); if (st && ids.includes(st)) deviceId = st; } catch (e) { /* no memory */ }
+        }
         if (!ids.includes(deviceId)) deviceId = j.default;
         const sel = document.getElementById("deviceSel");
         const names = { epocx1: "EPOC X #1", epocx2: "EPOC X #2", muse1: "Muse" };
@@ -1406,6 +1460,7 @@
         sel.style.display = "";
         sel.addEventListener("change", () => {
           deviceId = sel.value;
+          try { localStorage.setItem("msl-device", deviceId); } catch (e) { /* no memory */ }
           const u = new URL(location.href);
           u.searchParams.set("device", deviceId);
           history.replaceState(null, "", u);
@@ -2017,6 +2072,7 @@
 
     function onBrainDataReceived(data) {
       currentEEGData = data;
+      setTiltTarget(data.tilt);
 
       // 0. Timestamp & Playback Progress Update
       const nextSessionId = typeof data.session_id === "number" ? data.session_id : lastSessionId;
@@ -2099,8 +2155,10 @@
       }
 
       // 2. Global Cognitive Indices
-      setCachedText(domCache.metricAlphaProm, "alphaProm", Math.round(data.alpha_prominence * 100) + "%");
-      setCachedText(domCache.metricEngagement, "engagement", data.engagement.toFixed(2));
+      const noRegionData = !!data.regions && Object.keys(data.regions).length > 0 &&
+        Object.values(data.regions).every(r => r && r.no_data);   // device gone: nothing to show
+      setCachedText(domCache.metricAlphaProm, "alphaProm", noRegionData ? "--" : Math.round(data.alpha_prominence * 100) + "%");
+      setCachedText(domCache.metricEngagement, "engagement", noRegionData ? "--" : data.engagement.toFixed(2));
       if (typeof data.baseline_locked === "boolean" && !isCalibratingActive) {
         if (data.baseline_locked !== isBaselineLocked) {
           isBaselineLocked = data.baseline_locked;
@@ -2131,6 +2189,9 @@
         const bands = regions[rKey].bands;
         for (const b in bandSums) bandSums[b] += bands[b] || 0;
         rCount++;
+      }
+      if (rCount === 0) {
+        for (const b of BAND_KEYS) setCachedText(domCache.bandVals[b], "val_" + b, "--");
       }
       if (rCount > 0) {
         const bandAvgs = {};
@@ -2430,6 +2491,7 @@
 
       // Controls damping
       controls.update();
+      const tiltMoved = updateTilt(delta);
 
       // Sync zoom readout/slider when camera distance or target changes
       const curZoomDist = camera.position.distanceTo(controls.target);
@@ -2568,6 +2630,7 @@
 
       const isActiveScene =
         hadNewData ||
+        tiltMoved ||
         cameraMoved ||
         opacityChanged ||
         controls.autoRotate ||

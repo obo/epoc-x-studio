@@ -34,12 +34,16 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from .tilt import EPOC_LABEL, HeadTilt
 from .brain_map_view import (
+    BANDS,
+    BAND_COLORS,
     DEFAULT_FPS,
     EEG_CHANNELS,
     MUSE_ARTIFACT_STD,
     MUSE_CHANNELS,
     MUSE_FS,
+    MACRO_LOBES,
     MUSE_REGION_MAPPING,
     BrainDSP,
     BrainServerHandler,
@@ -50,6 +54,7 @@ from .brain_map_view import (
 
 OFFLINE_AFTER_S = 3.0          # no sample for this long: the device is shown as idle
 EPOC_FS = 128.0
+EPOC_FALLBACK_ACC = [16, 17, 18]             # MOT0..MOT2 (the accelerometer) in the unlabelled 27-channel layout
 EPOC_FALLBACK_COLUMNS = list(range(2, 16))   # 27-channel EPOC stream without labels: packet_size, frame_counter, 14 EEG...
 
 
@@ -73,12 +78,36 @@ class Device:
             self.dsp = BrainDSP(fs=EPOC_FS)
         self.dsp.set_stream_state("idle", False)   # until the first samples arrive
         self.broadcaster = SSEBroadcaster()
+        # head tilt from the accelerometer, shown by the page on top of the spin; the EPOC-X position is guessed every 5 s
+        self.tilt = HeadTilt(self.kind, on_mount=lambda m: log(f"[{self.id}] headset position guess: {EPOC_LABEL.get(m, m)}"))
         self.last_sample_mono = 0.0
         self.lsl_source_id = ""
+        self._remember_no_signal()
 
     @property
     def online(self) -> bool:
         return self.last_sample_mono > 0 and time.monotonic() - self.last_sample_mono < OFFLINE_AFTER_S
+
+    def _no_signal_frame(self) -> Dict:
+        """A frame in which no region has data: viewers show the brain dark instead of the last live colours."""
+        d = self.dsp
+        empty = {"no_data": True, "activity": 0.0, "dominant": "alpha", "color": BAND_COLORS["alpha"],
+                 "bands": {b: 0.0 for b in BANDS}, "raw_power": {b: 0.0 for b in BANDS}, "channels": []}
+        now = time.time()
+        return {
+            "timestamp": round(now, 3), "timestamp_iso": "", "time_hms": "", "elapsed_sec": 0.0, "duration_sec": None,
+            "is_replay": False, "can_seek": False, "stream_active": False, "stream_mode": "idle", "no_signal": True,
+            "session_id": d.session_id, "paused": False, "sample_count": 0, "fs": d.fs, "equalize": d.equalize,
+            "baseline_locked": d.baseline_locked, "artifact": False, "engagement": 0.0, "alpha_prominence": 0.0,
+            "global_dominant": "alpha", "channels": list(d.channels), "band_colors": BAND_COLORS,
+            "tilt": {"valid": False, "pitch_deg": 0.0, "roll_deg": 0.0, "age_s": None, "mount": None, "mount_label": None},
+            "regions": {r: dict(empty) for r in d.region_mapping},
+            "macro_regions": {m: {k: v for k, v in empty.items() if k != "raw_power" and k != "channels"} for m in MACRO_LOBES},
+        }
+
+    def _remember_no_signal(self) -> None:
+        with self.dsp.lock:
+            self.dsp._last_frame = self._no_signal_frame()
 
     def set_active(self, active: bool) -> None:
         with self.dsp.lock:
@@ -89,6 +118,9 @@ class Device:
             self.dsp.set_stream_state("live", False)
         else:
             self.dsp.set_stream_state("idle", False)
+            self.dsp.reset_window()          # forget the last live frame (new viewers must not get it) ...
+            self._remember_no_signal()       # ... give them the no-signal frame instead ...
+            self.broadcaster.broadcast(self._no_signal_frame())   # ... and darken the brains of the connected ones
         self.broadcaster.broadcast_event(
             "status", {"paused": False, "is_replay": False, "stream_active": active,
                        "stream_mode": "live" if active else "idle"})
@@ -114,11 +146,17 @@ def _columns(dev: Device, info) -> Optional[Dict]:
             return None
         codes = info.desc().child_value("stream_codes").split(",") or ["eeg"]
         eeg_code = codes.index("eeg") if "eeg" in codes else 0
-        return {"cols": [labels.index(c) for c in MUSE_CHANNELS], "code_col": labels.index("stream"), "code": eeg_code}
+        out = {"cols": [labels.index(c) for c in MUSE_CHANNELS], "code_col": labels.index("stream"), "code": eeg_code,
+               "acc_cols": None, "acc_code": None}
+        if all(c in labels for c in ("ax", "ay", "az")) and "acc" in codes:
+            out["acc_cols"] = [labels.index(c) for c in ("ax", "ay", "az")]
+            out["acc_code"] = codes.index("acc")
+        return out
     if labels and all(c in labels for c in EEG_CHANNELS):
-        return {"cols": [labels.index(c) for c in EEG_CHANNELS], "code_col": None, "code": None}
+        acc = [labels.index(c) for c in ("MOT0", "MOT1", "MOT2")] if all(c in labels for c in ("MOT0", "MOT1", "MOT2")) else None
+        return {"cols": [labels.index(c) for c in EEG_CHANNELS], "code_col": None, "code": None, "acc_cols": acc, "acc_code": None}
     if info.channel_count() == 27:
-        return {"cols": EPOC_FALLBACK_COLUMNS, "code_col": None, "code": None}
+        return {"cols": EPOC_FALLBACK_COLUMNS, "code_col": None, "code": None, "acc_cols": EPOC_FALLBACK_ACC, "acc_code": None}
     return None
 
 
@@ -150,6 +188,11 @@ def lsl_reader(dev: Device, stop: threading.Event) -> None:
             samples, stamps = inlet.pull_chunk(timeout=0.25, max_samples=512)
             if stamps:
                 arr = np.asarray(samples, dtype=np.float64)
+                if layout["acc_cols"] is not None:   # the accelerometer rows (Muse: some rows; EPOC-X: a column, NaN between)
+                    sel = np.ones(len(arr), dtype=bool) if layout["acc_code"] is None else arr[:, layout["code_col"]] == layout["acc_code"]
+                    now = time.monotonic()
+                    for a, t in zip(arr[sel][:, layout["acc_cols"]], np.asarray(stamps)[sel]):
+                        dev.tilt.push(a, ts=float(t), now=now)   # skips NaN and all-zero rows
                 if layout["code_col"] is not None:   # Muse: rows of all sensors are interleaved
                     keep = arr[:, layout["code_col"]] == layout["code"]
                     arr = arr[keep]
@@ -169,14 +212,29 @@ def lsl_reader(dev: Device, stop: threading.Event) -> None:
 
 def dsp_loop(dev: Device, fps: float, stop: threading.Event) -> None:
     interval = 1.0 / max(1.0, fps)
+    idle_sent = 0.0
     while not stop.is_set():
         if not dev.broadcaster.clients:   # nobody watching this device: no need to compute
             stop.wait(0.25)
             continue
         t0 = time.perf_counter()
         try:
+            if not dev.dsp.stream_active:
+                lf = dev.dsp._last_frame
+                if lf is None or not lf.get("no_signal"):
+                    dev._remember_no_signal()        # a frame computed while the device went idle must not survive as its last frame
             frame = dev.dsp.compute_frame()
+            if frame is not None and frame.get("stream_active", True) and not dev.dsp.stream_active:
+                # computed just before the device went idle and finished after: stale, never show it
+                dev._remember_no_signal()
+                frame = dict(dev._no_signal_frame())
+            if frame is not None and not frame.get("stream_active", True) and time.monotonic() - idle_sent < 1.0:
+                frame = None                         # an idle device repeats its no-signal frame only once a second
             if frame is not None:
+                if not frame.get("stream_active", True):
+                    idle_sent = time.monotonic()
+                frame = dict(frame)                  # the DSP keeps its last frame: do not add to that one
+                frame["tilt"] = dev.tilt.snapshot()
                 dev.broadcaster.broadcast(frame)
         except Exception as e:  # keep serving
             print(f"[!] DSP error ({dev.id}): {e}", file=sys.stderr, flush=True)
@@ -255,7 +313,8 @@ class MultiDeviceHandler(BrainServerHandler):
                 "default": self.default_device,
                 "logger_port": self.logger_port,
                 "devices": [
-                    {"id": d.id, "name": d.lsl_name, "kind": d.kind, "online": d.online,
+                    {"id": d.id, "name": d.lsl_name, "kind": d.kind, "online": d.online, "mount": d.tilt.mount,
+                     "mount_label": EPOC_LABEL.get(d.tilt.mount) if d.tilt.mount else None,
                      "channels": d.dsp.channels, "fs": d.dsp.fs}
                     for d in self.devices.values()
                 ],
